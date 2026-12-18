@@ -7,6 +7,12 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote as _urlquote
+
+
+def urlq(path: str) -> str:
+    """URL-encode an emitted asset path (spaces in filenames -> %20)."""
+    return _urlquote(path, safe="/%")
 
 # Treatment pages live at t/<slug>/index.html, so site assets sit two levels up.
 ASSET_PREFIX = "../../"
@@ -19,6 +25,7 @@ TREATMENT_CSS = r"""
 .t-hero-media{position:absolute;inset:0;z-index:-2;background-position:center;background-size:cover}
 .t-hero-video{position:absolute;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover;background:#000}
 .t-hero-video--cover{object-fit:cover}
+.t-hero-video--contain{object-fit:contain}
 @media (orientation:portrait){.t-hero-video{object-fit:cover}}
 .t-hero-scrim{position:absolute;inset:0;z-index:-1;background:linear-gradient(to top,rgba(20,20,18,.94) 0%,rgba(20,20,18,.16) 52%,rgba(20,20,18,.52) 100%)}
 .t-hero-inner{width:min(100%,960px)}
@@ -50,7 +57,9 @@ TREATMENT_CSS = r"""
 .t-block--full .t-fig{margin-inline:0}
 .t-block--full figcaption{padding-inline:var(--pad)}
 .t-video{position:relative;width:100%;aspect-ratio:16/9;background:#000}
-.t-video iframe,.t-video video{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover}
+.t-video--portrait{max-height:92vh}
+.t-video iframe{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover}
+.t-video video{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:contain}
 .t-split{display:grid;grid-template-columns:1fr 1fr;gap:clamp(28px,4.5vw,64px);align-items:start;width:var(--t-wide);margin:clamp(10px,1.6vw,22px) auto clamp(38px,6vw,72px)}
 .t-split>*{min-width:0}
 .t-split-pane{display:flex;flex-direction:column;gap:clamp(18px,2.4vw,32px)}
@@ -423,6 +432,46 @@ def img_dims(site_root: Path, resolved: str) -> tuple[int, int] | None:
     return dims
 
 
+_VIDEO_DIM_CACHE: dict[str, tuple[int, int] | None] = {}
+
+
+def video_dims(site_root: Path, resolved: str) -> tuple[int, int] | None:
+    """Display size of a video (rotation applied) — drives its aspect ratio."""
+    if not resolved.startswith(ASSET_PREFIX):
+        return None
+    rel = resolved[len(ASSET_PREFIX):]
+    if rel in _VIDEO_DIM_CACHE:
+        return _VIDEO_DIM_CACHE[rel]
+    dims = None
+    try:
+        import shutil
+        import subprocess
+
+        if shutil.which("ffprobe"):
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+                 "-of", "json", str(site_root / rel)],
+                capture_output=True, text=True, timeout=10,
+            )
+            streams = (json.loads(out.stdout or "{}").get("streams") or [])
+            if streams:
+                s = streams[0]
+                w, h = int(s.get("width") or 0), int(s.get("height") or 0)
+                rot = 0
+                for sd in s.get("side_data_list") or s.get("side_data") or []:
+                    if "rotation" in sd:
+                        rot = int(sd["rotation"])
+                if not rot:
+                    rot = int((s.get("tags") or {}).get("rotate") or 0)
+                if w and h:
+                    dims = (h, w) if abs(rot) % 180 == 90 else (w, h)
+    except Exception:
+        dims = None
+    _VIDEO_DIM_CACHE[rel] = dims
+    return dims
+
+
 def is_video(path: str) -> bool:
     return Path(path).suffix.lower() in {".mp4", ".webm", ".mov"}
 
@@ -458,7 +507,7 @@ def render_work(site_root: Path, items: list[dict[str, str]]) -> str:
         size_attr = f' width="{dims[0]}" height="{dims[1]}"' if dims else ""
         inner = (
             '<figure class="t-fig">'
-            f'<img src="{html.escape(src, quote=True)}" '
+            f'<img src="{html.escape(urlq(src), quote=True)}" '
             f'alt="{html.escape(_md_plain(item.get("title", "")), quote=True)}" loading="lazy" decoding="async"{size_attr}>'
             "</figure>"
         )
@@ -521,7 +570,7 @@ def render_moodboard(site_root: Path, items: list[dict]) -> str:
             cap = f"<figcaption>{caption}</figcaption>" if caption else ""
             cells.append(
                 f'<figure class="t-mood" style="--r:{item["_r"]}">'
-                f'<img src="{html.escape(src, quote=True)}" '
+                f'<img src="{html.escape(urlq(src), quote=True)}" '
                 f'alt="{html.escape(item.get("caption") or "", quote=True)}" loading="lazy" decoding="async">'
                 f"{cap}</figure>"
             )
@@ -729,18 +778,21 @@ def render_blocks(site_root: Path, body: str) -> str:
                 for ext in (".jpg", ".jpeg", ".png", ".webp"):
                     candidate = f"{stem}-poster{ext}"
                     if (site_root / candidate).exists():
-                        poster_attr = f' poster="{html.escape(ASSET_PREFIX + candidate, quote=True)}"'
+                        poster_attr = f' poster="{html.escape(urlq(ASSET_PREFIX + candidate), quote=True)}"'
                         break
+                vdims = video_dims(site_root, resolved)
+                ratio_attr = f' style="aspect-ratio:{vdims[0]}/{vdims[1]}"' if vdims else ""
+                portrait_cls = " t-video--portrait" if vdims and vdims[1] > vdims[0] else ""
                 media = (
-                    '<div class="t-video">'
-                    f'<video src="{html.escape(resolved, quote=True)}"{poster_attr} autoplay muted loop playsinline></video>'
+                    f'<div class="t-video{portrait_cls}"{ratio_attr}>'
+                    f'<video src="{html.escape(urlq(resolved), quote=True)}"{poster_attr} autoplay muted loop playsinline></video>'
                     "</div>"
                 )
             else:
                 dims = img_dims(site_root, resolved)
                 size_attr = f' width="{dims[0]}" height="{dims[1]}"' if dims else ""
                 media = (
-                    f'<img src="{html.escape(resolved, quote=True)}" '
+                    f'<img src="{html.escape(urlq(resolved), quote=True)}" '
                     f'alt="{html.escape(caption or alt, quote=True)}" loading="lazy" decoding="async"{size_attr}>'
                 )
             fig = f'<figure class="t-fig">{media}'
@@ -849,11 +901,15 @@ def render_treatment(
                 break
     hero_fit = str(meta.get("hero_fit") or "contain").strip().lower()
     hero_class = "t-hero-video t-hero-video--cover" if hero_fit == "cover" else "t-hero-video"
+    if hero_fit != "cover" and hero_src and is_video(hero_src):
+        hdims = video_dims(site_root, hero_src)
+        if hdims and hdims[1] > hdims[0]:
+            hero_class += " t-hero-video--contain"  # portrait hero: show the whole frame
 
     og_image_src = hero_poster_src or (hero_src if hero_src and not is_video(hero_src) else "")
     og_image_url = ""
     if og_image_src.startswith(ASSET_PREFIX):
-        og_image_url = f"{site_url}/{og_image_src[len(ASSET_PREFIX):]}"
+        og_image_url = f"{site_url}/{urlq(og_image_src[len(ASSET_PREFIX):])}"
     elif og_image_src.startswith(("http://", "https://")):
         og_image_url = og_image_src
     og_block = ""
@@ -875,20 +931,20 @@ def render_treatment(
     hero_markup = ""
     if hero_src and is_video(hero_src):
         poster_attr = (
-            f' poster="{html.escape(hero_poster_src, quote=True)}"'
+            f' poster="{html.escape(urlq(hero_poster_src), quote=True)}"'
             if hero_poster_src
             else ""
         )
         hero_markup += (
             f'<video class="{hero_class}" autoplay muted loop playsinline preload="metadata" '
             f'aria-hidden="true"{poster_attr}>'
-            f'<source src="{html.escape(hero_src, quote=True)}" type="video/mp4">'
+            f'<source src="{html.escape(urlq(hero_src), quote=True)}" type="video/mp4">'
             "</video>"
         )
     elif hero_src:
         hero_markup += (
             '<div class="t-hero-media" '
-            f'style="background-image:url(\'{html.escape(hero_src, quote=True)}\')"></div>'
+            f'style="background-image:url(\'{html.escape(urlq(hero_src), quote=True)}\')"></div>'
         )
     hero_text = meta.get("hero_text")
     hero_text = "full" if hero_text is None else str(hero_text).strip().lower()

@@ -1312,7 +1312,7 @@ def validate_internal_links() -> list[tuple[str, str]]:
             base = href.split("#", 1)[0].split("?", 1)[0]
             if not base:
                 continue
-            resolved = (path.parent / base).resolve()
+            resolved = (path.parent / urllib.parse.unquote(base)).resolve()
             try:
                 resolved.relative_to(SITE.resolve())
             except ValueError:
@@ -1344,7 +1344,7 @@ def validate_images() -> list[tuple[str, str]]:
     for path in sorted(SITE.rglob("*.html")):
         text = path.read_text(encoding="utf-8", errors="ignore")
         for src in re.findall(r'src="((?:\.\./)*assets/[^"]+)"', text):
-            resolved = (path.parent / src).resolve()
+            resolved = (path.parent / urllib.parse.unquote(src)).resolve()
             if not resolved.exists():
                 missing.append((str(path.relative_to(SITE)), src))
     return missing

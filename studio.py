@@ -20,7 +20,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import urllib.request
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import yaml
 from PIL import Image
@@ -71,16 +71,58 @@ VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
 BROWSER_SAFE_CODECS = {"h264", "vp8", "vp9"}
 
 
-def _video_codec(path: Path) -> str:
+def _video_info(path: Path) -> dict:
+    """Codec + display dimensions (rotation applied) for a video file."""
+    info = {"codec": "", "width": None, "height": None, "rotation": 0}
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path)],
+             "-show_entries", "stream=codec_name,width,height:stream_tags=rotate:stream_side_data=rotation",
+             "-of", "json", str(path)],
             capture_output=True, text=True,
         )
-        return out.stdout.strip().lower()
+        streams = (json.loads(out.stdout or "{}").get("streams") or [])
+        if streams:
+            s = streams[0]
+            info["codec"] = str(s.get("codec_name") or "").lower()
+            rot = 0
+            for sd in s.get("side_data_list") or s.get("side_data") or []:
+                if "rotation" in sd:
+                    rot = int(sd["rotation"])
+            if not rot:
+                rot = int((s.get("tags") or {}).get("rotate") or 0)
+            info["rotation"] = rot
+            w, h = s.get("width"), s.get("height")
+            if w and h:
+                if abs(rot) % 180 == 90:
+                    w, h = h, w
+                info["width"], info["height"] = int(w), int(h)
     except Exception:
-        return ""
+        pass
+    return info
+
+
+def _video_codec(path: Path) -> str:
+    return _video_info(path)["codec"]
+
+
+def _has_faststart(path: Path) -> bool:
+    """True if the moov atom sits before mdat (Safari needs this to start playing promptly)."""
+    try:
+        with path.open("rb") as fh:
+            while True:
+                head = fh.read(8)
+                if len(head) < 8:
+                    return False
+                size = int.from_bytes(head[:4], "big")
+                typ = head[4:8]
+                if typ == b"moov":
+                    return True
+                if typ == b"mdat" or size < 8:
+                    return False
+                fh.seek(size - 8, 1)
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- content IO
@@ -445,22 +487,41 @@ def handle_upload(query: dict, payload: bytes) -> dict:
     # (HEVC, ProRes, mpeg4...) to H.264 and standardise containers on .mp4.
     suffix = target.suffix.lower()
     if suffix in VIDEO_EXTS and shutil.which("ffmpeg"):
-        codec = _video_codec(target)
-        converted = target.with_suffix(".mp4")
-        if codec not in BROWSER_SAFE_CODECS:
+        vinfo = _video_info(target)
+        codec = vinfo["codec"]
+        # Portrait phone video is often stored landscape with rotation metadata.
+        # Transcoding bakes that rotation into the pixels (ffmpeg autorotates),
+        # so the file itself is vertical everywhere — poster, preview, page.
+        needs_bake = abs(vinfo["rotation"]) % 180 == 90
+        # ffmpeg cannot read and write the same file, so an .mp4 that needs
+        # transcoding goes to a temp name first and is renamed back after.
+        temp_conv = suffix == ".mp4"
+        converted = target.with_name(target.stem + "-conv.mp4") if temp_conv else target.with_suffix(".mp4")
+        if codec not in BROWSER_SAFE_CODECS or needs_bake:
+            # scale to even dimensions: libx264 refuses odd sizes (e.g. 719x1279
+            # screen recordings), which used to fail silently and leave an
+            # unplayable file behind.
             cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(target),
+                   "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                    "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                   "-c:a", "aac", "-pix_fmt", "yuv420p", str(converted)]
+                   "-c:a", "aac", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(converted)]
         elif suffix != ".mp4":
             cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(target), "-c", "copy", str(converted)]
+        elif not _has_faststart(target):
+            # playable codec but moov at the end — remux (lossless) so Safari starts instantly
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(target),
+                   "-c", "copy", "-movflags", "+faststart", str(converted)]
         else:
             cmd = None
         if cmd:
             done = subprocess.run(cmd, capture_output=True, text=True)
             if done.returncode == 0 and converted.exists():
                 target.unlink()
-                target = converted
-            elif converted != target and converted.exists():
+                if temp_conv:
+                    converted.rename(target)  # keep the uploaded filename
+                else:
+                    target = converted
+            elif converted.exists():
                 converted.unlink()
 
     result = subprocess.run(
@@ -471,7 +532,10 @@ def handle_upload(query: dict, payload: bytes) -> dict:
     final_name = resolve_asset_name(directory, target.stem) or name
     final_path = directory / final_name
     width = height = None
-    if final_path.suffix.lower() not in {".mp4", ".webm", ".mov"}:
+    if final_path.suffix.lower() in VIDEO_EXTS:
+        vinfo = _video_info(final_path)
+        width, height = vinfo["width"], vinfo["height"]
+    elif final_path.suffix.lower() not in {".mp4", ".webm", ".mov"}:
         try:
             with Image.open(final_path) as im:
                 width, height = im.size
@@ -578,7 +642,7 @@ class Studio(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         url = urlparse(self.path)
-        path = url.path
+        path = unquote(url.path)  # browsers send %20 for spaces in filenames
         if path in ("/", "/index.html"):
             self._send(200, APP_HTML.encode(), "text/html; charset=utf-8")
             return
@@ -783,7 +847,7 @@ APP_HTML = r"""<!doctype html>
   textarea{resize:vertical;min-height:88px}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
   .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 14px}
-  .thumb{width:150px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;
+  .thumb{width:150px;aspect-ratio:16/9;object-fit:contain;border-radius:6px;
          background:#000;display:block}
   .drop{border:1px dashed var(--dim);border-radius:8px;padding:10px;text-align:center;
         color:var(--dim);font-size:12px;cursor:pointer}
@@ -806,7 +870,7 @@ APP_HTML = r"""<!doctype html>
   .out{white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;color:var(--muted);
        background:#0f0f0d;border-radius:8px;padding:12px;margin-top:14px}
   .hint{color:var(--dim);font-size:12px;margin:4px 0 14px}
-  .hero-prev{width:100%;max-height:260px;object-fit:cover;border-radius:8px}
+  .hero-prev{width:100%;max-height:260px;object-fit:contain;background:#000;border-radius:8px}
 </style>
 </head>
 <body>
